@@ -42,15 +42,6 @@ impl Category {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Category::Personal => "PER",
-            Category::Work => "WRK",
-            Category::Family => "FAM",
-            Category::Other => "OTH",
-        }
-    }
-
     pub fn next(self) -> Category {
         match self {
             Category::Personal => Category::Work,
@@ -137,24 +128,20 @@ impl Contact {
         serde_json::from_slice(bytes).map_err(|_| RecordError::Unparsable)
     }
 
-    /// Case-insensitive substring match on name, phone, email and notes.
+    /// Case-insensitive substring match on name, phone, email and notes. A
+    /// number matches a phone however either is spaced or punctuated.
     /// An empty query matches everything.
     pub fn matches(&self, query: &str) -> bool {
         let q = fold(query.trim());
         if q.is_empty() {
             return true;
         }
-        [&self.name, &self.phone, &self.email, &self.notes].iter().any(|f| fold(f).contains(&q))
-    }
-
-    /// Display line for the contact list.
-    pub fn list_line(&self) -> String {
-        let mut s = format!("[{}] {}", self.category.short(), self.name);
-        if !self.phone.is_empty() {
-            s.push_str(" · ");
-            s.push_str(&self.phone);
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let number = !q.chars().any(|c| c.is_alphabetic() || c == '@') && !digits(&q).is_empty();
+        if number && digits(&self.phone).contains(&digits(&q)) {
+            return true;
         }
-        s
+        [&self.name, &self.phone, &self.email, &self.notes].iter().any(|f| fold(f).contains(&q))
     }
 }
 
@@ -293,10 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn list_line() {
-        let mut a = c("Ada", Category::Family);
-        assert_eq!(a.list_line(), "[FAM] Ada");
-        a.phone = "123".into();
-        assert_eq!(a.list_line(), "[FAM] Ada · 123");
+    fn numbers_are_found_however_they_are_written() {
+        let mut c = Contact::new();
+        c.name = "Ada".into();
+        c.phone = "+1 (555) 010-1234".into();
+        for q in ["5550101234", "555-010", "010 1234", "+1555", "(555)"] {
+            assert!(c.matches(q), "{q}");
+        }
+        for q in ["5559", "ada5", "x555"] {
+            assert!(!c.matches(q), "{q}");
+        }
     }
 }

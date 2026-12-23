@@ -3,8 +3,10 @@
 //! effects, and draws its state.
 
 use contacts_core::contact::is_record_key;
-use contacts_core::{Contact, Effect, Entropy, EntropyError, Entry, Field, Input, Screen, Ui};
-use gam::menu::Point;
+use contacts_core::{Contact, SortMode, Effect, Entropy, EntropyError, Entry, Field, Input, Screen, Ui};
+use core::fmt::Write;
+
+use gam::menu::{Point, TextBounds, TextView};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -50,6 +52,17 @@ pub struct App {
     ui: Ui,
     list: ListState,
     visible_rows: usize,
+}
+
+/// `Store::write_bytes` deletes the old record first, so a write that fails
+/// (a full store) would lose it. Put the old one back if that happens.
+fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let old = store.read_bytes(key)?.map(Zeroizing::new);
+    store.write_bytes(key, bytes).inspect_err(|_| {
+        if let Some(old) = old {
+            store.write_bytes(key, &old).ok();
+        }
+    })
 }
 
 impl App {
@@ -130,14 +143,14 @@ impl App {
                 return;
             }
         };
-        match self.store.write_bytes(&key, &bytes) {
+        match write_or_restore(&self.store, &key, &bytes) {
             Ok(()) => {
                 let basis = self.store.basis_of(&key).ok().flatten();
                 self.ui.on_saved(key, contact, basis);
             }
             Err(e) => {
                 log::error!("save failed: {:?}", e.kind());
-                self.ui.on_save_failed(&e.kind().to_string());
+                self.ui.on_save_failed("storage is full or failing");
             }
         }
     }
@@ -169,7 +182,7 @@ impl App {
     pub fn draw(&mut self) {
         self.canvas.clear();
         match self.ui.screen {
-            Screen::List => self.draw_list("⏎ view · N new · S search · O sort · D del · ⌫ quit"),
+            Screen::List => self.draw_list("Enter open · N new · S search · O sort · D delete"),
             Screen::Search => self.draw_search(),
             Screen::View => self.draw_view(),
             Screen::Edit => self.draw_edit(),
@@ -186,12 +199,32 @@ impl App {
             self.para(top + 10, bottom, GlyphStyle::Regular, msg);
             return;
         }
-        let labels: Vec<Zeroizing<String>> =
-            self.ui.filtered.iter().map(|&i| Zeroizing::new(self.ui.entries[i].contact.list_line())).collect();
-        let labels: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let row_h = self.canvas.line_height(GlyphStyle::Regular) + 4;
+        let by_category = self.ui.sort == SortMode::ByCategory;
+        let names: Vec<&str> = self.ui.filtered.iter().map(|&i| self.ui.entries[i].contact.name.as_str()).collect();
         self.list.selected = self.ui.cursor;
         self.list.clamp(n, self.visible_rows);
-        self.visible_rows = self.canvas.list(top, bottom, &labels, &self.list).max(1);
+        self.visible_rows = self.canvas.list(top, bottom, &names, &self.list).max(1);
+        // The number at the right, or the category when sorted by it.
+        for (row, i) in self.list.visible_range(n, self.visible_rows).enumerate() {
+            let c = &self.ui.entries[self.ui.filtered[i]].contact;
+            let text = if by_category { c.category.label() } else { c.phone.as_str() };
+            if c.name.chars().count() + text.chars().count() <= 38 {
+                self.right(top + row as isize * row_h + 2, text);
+            }
+        }
+    }
+
+    /// Text ending at the right margin.
+    fn right(&self, y: isize, text: &str) {
+        let w = self.canvas.size().x;
+        let mut tv = TextView::new(self.canvas.gid(), TextBounds::GrowableFromTr(Point::new(w - MARGIN - 4, y), 180));
+        tv.style = GlyphStyle::Regular;
+        tv.clear_area = false;
+        tv.draw_border = false;
+        tv.margin = Point::new(0, 0);
+        write!(tv.text, "{text}").ok();
+        self.canvas.gam().post_textview(&mut tv).ok();
     }
 
     fn draw_list(&mut self, hint: &str) {
@@ -199,11 +232,11 @@ impl App {
         let mut bottom = self.footer_and_status(hint);
         let small = self.canvas.line_height(GlyphStyle::Small);
         if !self.ui.query.is_empty() {
-            let q = Zeroizing::new(format!("Filter \"{}\": {} match(es) · ⌫ clears", self.ui.query, self.ui.filtered.len()));
+            let q = Zeroizing::new(format!("Filter \"{}\": {} found · Backspace clears", self.ui.query, self.ui.filtered.len()));
             top += self.canvas.text(top, GlyphStyle::Small, &q);
         }
         if self.ui.unreadable > 0 {
-            self.canvas.text(bottom - small, GlyphStyle::Small, &format!("{} unreadable record(s) left untouched", self.ui.unreadable));
+            self.canvas.text(bottom - small, GlyphStyle::Small, &format!("Couldn't read {} saved contacts. They were left alone.", self.ui.unreadable));
             bottom -= small;
         }
         self.draw_contacts(top, bottom);
@@ -211,7 +244,7 @@ impl App {
 
     fn draw_search(&mut self) {
         let mut y = self.canvas.header("Search contacts");
-        let bottom = self.footer_and_status("type · ⏎ done · ⌫ delete/cancel · F4 cancel");
+        let bottom = self.footer_and_status("type · ↑↓ pick · Enter done · F4 cancel");
         y += self.canvas.text(y, GlyphStyle::Small, "Name, phone, email or notes:");
         let mut q = Zeroizing::new(self.ui.query.clone());
         q.push('_');
@@ -219,34 +252,49 @@ impl App {
         let w = self.canvas.size().x;
         self.canvas.frame(Point::new(MARGIN - 2, y - 2), Point::new(w - MARGIN + 1, y + h + 2), 1);
         y += self.canvas.text(y, GlyphStyle::Regular, &q) + 6;
-        y += self.canvas.text(y, GlyphStyle::Small, &format!("{} match(es)", self.ui.filtered.len()));
+        y += self.canvas.text(y, GlyphStyle::Small, &format!("Matches: {}", self.ui.filtered.len()));
         self.draw_contacts(y, bottom);
     }
 
     fn draw_view(&self) {
         let Some(e) = self.ui.target() else { return };
         let c = &e.contact;
-        let mut y = self.canvas.header(&c.name);
-        let bottom = self.footer_and_status("E edit · D delete · ⌫ back");
-        let basis = e.basis.as_deref().unwrap_or("?");
-        y += self.canvas.text(y, GlyphStyle::Small, &format!("{} · basis {}", c.category.label(), basis));
-        y += 4;
-        for (label, value) in [("Phone", &c.phone), ("Email", &c.email)] {
-            if !value.is_empty() {
-                let line = Zeroizing::new(format!("{label}: {value}"));
-                y = self.para(y, bottom, GlyphStyle::Regular, &line);
+        let top = self.canvas.header(c.category.label());
+        let bottom = self.footer_and_status("E edit · D delete · F4 back");
+        let w = self.canvas.size().x;
+        // Laid out like a card, the name first and large.
+        let (left, right) = (MARGIN + 12, w - MARGIN - 12);
+        let mut y = top + 18;
+        let style = if c.name.chars().count() <= 40 { GlyphStyle::Large } else { GlyphStyle::Bold };
+        y += self.canvas.text_in(Point::new(left, y), Point::new(right, y + 3 * self.canvas.line_height(style)), style, &c.name) + 10;
+        self.canvas.line(Point::new(left, y), Point::new(right, y));
+        y += 10;
+        let small = self.canvas.line_height(GlyphStyle::Small);
+        let reg = self.canvas.line_height(GlyphStyle::Regular);
+        for (label, value) in [("Phone", &c.phone), ("Email", &c.email), ("Notes", &c.notes)] {
+            if value.is_empty() || y + small + reg > bottom {
+                continue;
             }
+            self.canvas.text_in(Point::new(left, y), Point::new(right, y + small), GlyphStyle::Small, label);
+            y += small + 2;
+            let most = if label == "Notes" { 5 } else { 2 };
+            y += self.canvas.text_in(Point::new(left, y), Point::new(right, (y + most * reg).min(bottom)), GlyphStyle::Regular, value) + 10;
         }
-        if !c.notes.is_empty() {
-            y += self.canvas.text(y, GlyphStyle::Small, "Notes:");
-            self.para(y, bottom, GlyphStyle::Regular, &c.notes);
+        if c.phone.is_empty() && c.email.is_empty() && c.notes.is_empty() {
+            self.canvas.text_in(Point::new(left, y), Point::new(right, y + reg), GlyphStyle::Regular, "Only a name so far. E adds more.");
+            y += reg + 10;
+        }
+        self.canvas.frame(Point::new(MARGIN, top + 6), Point::new(w - MARGIN, y), 2);
+        let basis = e.basis.as_deref().unwrap_or("?");
+        if y + small + 8 < bottom {
+            self.canvas.text(y + 8, GlyphStyle::Small, &format!("Kept in basis {basis}"));
         }
     }
 
     fn draw_edit(&self) {
         let title = if self.ui.is_new() { "New contact" } else { "Edit contact" };
         let mut y = self.canvas.header(title);
-        let bottom = self.footer_and_status("↑↓ field · ⏎ next · F2 save · F4 cancel");
+        let bottom = self.footer_and_status("↑↓ field · Enter next · F2 save · F4 cancel");
         let w = self.canvas.size().x;
         let row_h = self.canvas.line_height(GlyphStyle::Regular) + 6;
         let f = &self.ui.form;
@@ -266,7 +314,13 @@ impl App {
                     };
                     line.push_str(field.label());
                     line.push_str(": ");
-                    line.push_str(v);
+                    // Show the end of a long line being typed, not its start.
+                    let most = if selected && *field != Field::Notes { 30 } else { usize::MAX };
+                    let n = v.chars().count();
+                    if n > most {
+                        line.push('…');
+                    }
+                    line.extend(v.chars().skip(n.saturating_sub(most)));
                     if selected {
                         line.push('_');
                     }
@@ -295,7 +349,7 @@ impl App {
         let bottom = self.footer_and_status("Y delete · any other key cancels");
         y += self.canvas.text(y, GlyphStyle::Bold, &e.contact.name);
         y += 6;
-        self.para(y, bottom, GlyphStyle::Small, "Removes the PDDB key. Old flash pages are not overwritten immediately.");
+        self.para(y, bottom, GlyphStyle::Small, "This can't be undone. Old flash pages are not overwritten immediately.");
     }
 
     fn draw_confirm_discard(&self) {

@@ -358,11 +358,17 @@ impl Ui {
             self.status = "Name is required".into();
             return Effect::None;
         }
+        for f in [Field::Name, Field::Phone, Field::Email, Field::Notes] {
+            if let Some(t) = f.text(&mut self.form) {
+                *t = t.trim().to_string();
+            }
+        }
         let key = match &self.form_key {
             Some(k) => k.clone(),
-            None => match new_key(rng) {
-                Ok(k) => k,
-                Err(_) => {
+            // A name already in use means the TRNG is stuck: never overwrite.
+            None => match (0..4).filter_map(|_| new_key(rng).ok()).find(|k| self.find(k).is_none()) {
+                Some(k) => k,
+                None => {
                     self.status = "TRNG error: not saved".into();
                     return Effect::None;
                 }
@@ -398,14 +404,14 @@ impl Ui {
     }
 
     /// The write failed: stay on the form with everything typed.
-    pub fn on_save_failed(&mut self, why: &str) { self.status = format!("Save failed: {why}"); }
+    pub fn on_save_failed(&mut self, why: &str) { self.status = format!("Not saved: {why}"); }
 
     fn key_search(&mut self, key: Input) -> Effect {
         match key {
-            Input::Enter => {
-                self.cursor = 0;
-                self.screen = Screen::List;
-            }
+            Input::Up => self.cursor = self.cursor.saturating_sub(1),
+            Input::Down => self.cursor = (self.cursor + 1).min(self.filtered.len().saturating_sub(1)),
+            // Keeps the match that was picked with the arrows.
+            Input::Enter => self.screen = Screen::List,
             Input::Backspace if !self.query.is_empty() => {
                 self.query.pop();
                 self.refresh();
@@ -574,6 +580,29 @@ mod tests {
         assert!(matches!(ui.on_key(Input::F(2), &mut Broken), Effect::None));
         assert_eq!(ui.status, "TRNG error: not saved");
         assert_eq!(ui.form.name, "Eve");
+    }
+
+    #[test]
+    fn a_stuck_trng_never_overwrites_a_contact() {
+        let mut ui = Ui::new();
+        for name in [" Ada ", "Bob"] {
+            ui.on_key(Input::Char('n'), &mut Stuck(5));
+            type_str(&mut ui, name);
+            if let Effect::Save(k, c) = ui.on_key(Input::F(2), &mut Stuck(5)) {
+                ui.on_saved(k, c, None);
+                press(&mut ui, &[Input::F(4)]);
+            }
+        }
+        assert_eq!(names(&ui), ["Ada"], "trimmed, and still there");
+        assert!(ui.status.contains("TRNG"));
+        assert_eq!(ui.form.name, "Bob", "nothing typed is lost");
+    }
+
+    #[test]
+    fn arrows_pick_a_match_while_searching() {
+        let mut ui = sample();
+        press(&mut ui, &[Input::Char('s'), Input::Down, Input::Down, Input::Enter]);
+        assert_eq!(ui.selected().unwrap().contact.name, "carol");
     }
 
     #[test]

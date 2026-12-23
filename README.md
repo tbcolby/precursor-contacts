@@ -5,7 +5,7 @@ An offline address book for the [Precursor](https://precursor.dev). Contacts liv
 ## Features
 
 - **Contacts** with name (required, up to 40 chars), phone (20), email (60), notes (120) and a category (Personal, Work, Family, Other). Limits count characters, so accented names work.
-- **Search** as you type across name, phone, email and notes, case-insensitive. The filter stays on the list until you clear it.
+- **Search** as you type across name, phone, email and notes, case-insensitive; numbers match however they are spaced. The filter stays on the list until you clear it.
 - **Sort** alphabetically or by category then name. Both use the same case-insensitive name order.
 - **View** shows every field and which PDDB basis the contact lives in.
 - **Add / edit / delete**, with a confirmation before deleting and before discarding unsaved edits. Saving without a name keeps the form and says "Name is required".
@@ -24,6 +24,7 @@ An offline address book for the [Precursor](https://precursor.dev). Contacts liv
 | | Backspace | Clear the search filter; with no filter, leave the app |
 | | F4 | Leave the app |
 | Search | type | Filter as you type |
+| | ↑ ↓ | Pick a match |
 | | Enter | Back to the filtered list |
 | | Backspace | Delete a character; on an empty query, cancel |
 | | F4 | Cancel (clears the filter) |
@@ -59,7 +60,7 @@ Contacts are encrypted at rest by the PDDB. Anyone who can unlock a basis can re
 - No vCard import/export and no QR export yet.
 - Contact text is wiped from the app's own buffers on drop where practical (`zeroize`), and `Debug` output never contains it. Copies made by GAM when drawing, and transient buffers inside `serde_json` and the PDDB, are outside the app's control.
 - The 0.1.0 keys (`index`, `config`, `contact.<id>`) are not migrated: that version never compiled, so no device has such data.
-- Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and 35 host tests.
+- Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and 31 host tests.
 
 ## Build and test
 
