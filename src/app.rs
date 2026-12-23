@@ -46,7 +46,12 @@ fn to_input(key: Key) -> Input {
     }
 }
 
+/// Said where the empty list would be.
+const UNLISTED: &str = "Couldn't read your contacts just now. Nothing was changed. Leave the app and open it again.";
+
 pub struct App {
+    /// The records couldn't be listed, which is not the same as there being none.
+    unlisted: bool,
     canvas: Canvas,
     store: Store,
     trng: Trng,
@@ -110,6 +115,7 @@ impl App {
     pub fn new(xns: &xous_names::XousNames, canvas: Canvas, store: Store) -> Self {
         let trng = Trng::new(xns).expect("can't connect to TRNG");
         let mut app = Self {
+            unlisted: false,
             canvas,
             store,
             trng,
@@ -131,6 +137,7 @@ impl App {
     /// and contacts in a just-unlocked basis appear. Unreadable records are
     /// counted and never rewritten.
     pub fn reload(&mut self) {
+        self.unlisted = false;
         let mut entries = Vec::new();
         let mut unreadable = 0;
         match self.store.keys() {
@@ -160,10 +167,13 @@ impl App {
             }
             Err(e) => {
                 log::error!("couldn't list keys: {:?}", e.kind());
-                self.ui.status = "Couldn't read contacts".into();
+                self.unlisted = true;
             }
         }
         self.ui.set_entries(entries, unreadable);
+        if self.unlisted {
+            self.ui.status.clear();
+        }
         self.draw();
     }
 
@@ -210,6 +220,10 @@ impl App {
     pub fn on_foreground(&mut self) {
         self.ui.now = self.clock.get_local_time_ms();
         self.canvas.refresh_size();
+        if self.unlisted {
+            self.reload();
+            return;
+        }
         self.draw();
     }
 
@@ -254,7 +268,7 @@ impl App {
     fn draw_contacts(&mut self, top: isize, bottom: isize) {
         let n = self.ui.filtered.len();
         if n == 0 {
-            let msg = if self.ui.entries.is_empty() { "No contacts yet. Press N to add one." } else { "No matches." };
+            let msg = if self.unlisted { UNLISTED } else if self.ui.entries.is_empty() { "No contacts yet. Press N to add one." } else { "No matches." };
             self.para(top + 10, bottom, GlyphStyle::Regular, msg);
             return;
         }
@@ -308,6 +322,10 @@ impl App {
             let text = Zeroizing::new(format!("Say hello to {}? You talked {}.", e.contact.name, stamp::ago(e.contact.talked, self.ui.today().unwrap_or(0))));
             self.canvas.text(bottom - small, GlyphStyle::Small, &text);
             bottom -= small;
+        }
+        if self.unlisted {
+            self.para(top + 10, bottom, GlyphStyle::Regular, UNLISTED);
+            return;
         }
         if self.ui.entries.is_empty() {
             self.blank_card(top, bottom);
