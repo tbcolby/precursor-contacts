@@ -75,7 +75,12 @@ pub struct Contact {
     pub birthday: String,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub favorite: bool,
+    /// The day you last talked, counted from 1970. 0: not marked.
+    #[serde(default, skip_serializing_if = "never")]
+    pub talked: u32,
 }
+
+fn never(day: &u32) -> bool { *day == 0 }
 
 /// Personal data: `Debug` shows only the shape, so a stray `{:?}` in a log
 /// line can't leak who is in the address book.
@@ -119,6 +124,7 @@ impl Contact {
             category: Category::Personal,
             birthday: String::new(),
             favorite: false,
+            talked: 0,
         }
     }
 
@@ -317,6 +323,7 @@ mod tests {
         assert_eq!(serde_json::to_vec(&c).unwrap(), old);
         c.birthday = "29 Feb".into();
         c.favorite = true;
+        c.talked = 20_810;
         let mut bytes = serde_json::to_vec(&c).unwrap();
         bytes.extend_from_slice(b"stale\"}");
         assert!(Contact::parse(&bytes).unwrap() == c);

@@ -11,6 +11,8 @@ use crate::entropy::Entropy;
 
 pub const MAX_QUERY: usize = 30;
 pub const MAX_BIRTHDAY: usize = 12;
+/// A favorite you haven't talked to for this many days is worth a hello.
+pub const HELLO_AFTER: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -133,6 +135,10 @@ pub struct Ui {
     pub birthday_cursor: usize,
     /// Where the card goes back to.
     view_from: Screen,
+    /// What `T` replaced, so that a second press takes it back.
+    talked_before: Option<(String, u32)>,
+    /// Said once the next save is done.
+    said: Option<&'static str>,
     /// Where a saved contact leads.
     saved_to: Screen,
 }
@@ -161,6 +167,8 @@ impl Ui {
             now: None,
             birthday_cursor: 0,
             view_from: Screen::List,
+            talked_before: None,
+            said: None,
             saved_to: Screen::View,
         }
     }
@@ -207,6 +215,65 @@ impl Ui {
         c.favorite = !c.favorite;
         self.saved_to = self.screen;
         Effect::Save(self.entries[i].key.clone(), c)
+    }
+
+    /// Today as days since 1970, if the clock is set.
+    pub fn today(&self) -> Option<u32> { self.now.map(|ms| (ms / 86_400_000) as u32) }
+
+    /// The favorite you haven't talked to for longest, if that is long enough.
+    /// Only people you have marked before: others would be a nag.
+    pub fn hello(&self) -> Option<&Entry> {
+        let today = self.today()?;
+        self.entries
+            .iter()
+            .filter(|e| e.contact.favorite && e.contact.talked > 0 && today.saturating_sub(e.contact.talked) >= HELLO_AFTER)
+            .min_by_key(|e| e.contact.talked)
+    }
+
+    /// Mark that you talked today; pressed again, take it back.
+    fn toggle_talked(&mut self) -> Effect {
+        let Some(today) = self.today() else {
+            self.status = "Set the clock first, then T marks the day.".into();
+            return Effect::None;
+        };
+        let Some(i) = self.target.as_ref().and_then(|k| self.find(k)) else { return Effect::None };
+        let key = self.entries[i].key.clone();
+        let mut c = self.entries[i].contact.clone();
+        if c.talked == today {
+            c.talked = self.talked_before.take().filter(|(k, _)| *k == key).map_or(0, |b| b.1);
+            self.said = Some("Not today, then.");
+        } else {
+            self.talked_before = Some((key.clone(), c.talked));
+            c.talked = today;
+            self.said = Some("Postmarked today.");
+        }
+        self.saved_to = Screen::View;
+        Effect::Save(key, c)
+    }
+
+    /// What the list jumps by: favorites, then first letters; or categories.
+    fn group(&self, i: usize) -> (bool, String) {
+        let c = &self.entries[self.filtered[i]].contact;
+        match self.sort {
+            SortMode::Alpha if c.favorite => (true, String::new()),
+            SortMode::Alpha => (false, c.name.chars().next().map(|c| c.to_lowercase().to_string()).unwrap_or_default()),
+            SortMode::ByCategory => (false, c.category.label().into()),
+        }
+    }
+
+    fn jump(&mut self, forward: bool) {
+        let n = self.filtered.len();
+        if n == 0 {
+            return;
+        }
+        let here = self.group(self.cursor);
+        if forward {
+            self.cursor = (self.cursor..n).find(|&i| self.group(i) != here).unwrap_or(n - 1);
+        } else {
+            let before = self.cursor.saturating_sub(1);
+            let there = self.group(before);
+            self.cursor = (0..=before).rev().take_while(|&i| self.group(i) == there).last().unwrap_or(0);
+        }
     }
 
     fn key_birthdays(&mut self, key: Input) -> Effect {
@@ -304,6 +371,8 @@ impl Ui {
         match key {
             Input::Up => self.cursor = self.cursor.saturating_sub(1),
             Input::Down => self.cursor = (self.cursor + 1).min(n.saturating_sub(1)),
+            Input::Left => self.jump(false),
+            Input::Right => self.jump(true),
             Input::Enter => {
                 if let Some(k) = self.selected().map(|e| e.key.clone()) {
                     self.target = Some(k);
@@ -358,6 +427,7 @@ impl Ui {
                 }
             }
             Input::Char('f') | Input::Char('F') => return self.toggle_favorite(self.target.clone()),
+            Input::Char('t') | Input::Char('T') => return self.toggle_talked(),
             // The cards of the list it was opened from, one after another.
             Input::Up | Input::Down if self.view_from == Screen::Birthdays => {
                 self.key_birthdays(key);
@@ -480,9 +550,10 @@ impl Ui {
 
     /// The app wrote the contact. `basis` is where it landed.
     pub fn on_saved(&mut self, key: String, contact: Contact, basis: Option<String>) {
-        self.status = match &basis {
-            Some(b) => format!("Saved (basis {b})"),
-            None => "Saved".into(),
+        self.status = match (&basis, self.said.take()) {
+            (_, Some(said)) => said.into(),
+            (Some(b), None) => format!("Saved (basis {b})"),
+            (None, None) => "Saved".into(),
         };
         match self.find(&key) {
             Some(i) => {
@@ -505,7 +576,10 @@ impl Ui {
     }
 
     /// The write failed: stay on the form with everything typed.
-    pub fn on_save_failed(&mut self, why: &str) { self.status = format!("Not saved: {why}"); }
+    pub fn on_save_failed(&mut self, why: &str) {
+        self.said = None;
+        self.status = format!("Not saved: {why}");
+    }
 
     fn key_search(&mut self, key: Input) -> Effect {
         match key {
@@ -1038,5 +1112,68 @@ mod tests {
             }
         }
         assert!(saves > 40, "{saves}");
+    }
+
+    fn people() -> Ui {
+        let mut ui = Ui::new();
+        let names = [("a", "Zoe"), ("b", "ada"), ("c", "Anna"), ("d", "Bob"), ("e", "Eve")];
+        ui.set_entries(names.iter().map(|(k, n)| entry(k, n, Category::Work)).collect(), 0);
+        ui
+    }
+
+    /// Carry out a save as the app does.
+    fn done(ui: &mut Ui, e: Effect) {
+        if let Effect::Save(k, c) = e {
+            ui.on_saved(k, c, None);
+        }
+    }
+
+    #[test]
+    fn talking_is_marked_and_taken_back() {
+        let mut ui = people();
+        press(&mut ui, &[Input::Enter]);
+        assert!(matches!(press(&mut ui, &[Input::Char('t')]), Effect::None), "no clock, no date");
+        assert!(ui.status.contains("clock"));
+        ui.now = Some(20_000 * 86_400_000 + 5);
+        let i = ui.entries.iter().position(|e| e.key == "b").unwrap();
+        ui.entries[i].contact.talked = 19_000;
+        let e = press(&mut ui, &[Input::Char('t')]);
+        done(&mut ui, e);
+        assert_eq!((ui.target().unwrap().contact.talked, ui.screen), (20_000, Screen::View));
+        let e = press(&mut ui, &[Input::Char('t')]);
+        done(&mut ui, e);
+        assert_eq!(ui.target().unwrap().contact.talked, 19_000);
+    }
+
+    #[test]
+    fn hello_goes_to_the_favorite_you_miss_longest() {
+        let mut ui = people();
+        for (i, (talked, favorite)) in [(19_980, true), (19_970, true), (19_000, false), (0, true), (19_950, true)].into_iter().enumerate() {
+            ui.entries[i].contact.talked = talked;
+            ui.entries[i].contact.favorite = favorite;
+        }
+        assert!(ui.hello().is_none(), "no clock");
+        ui.now = Some(20_000 * 86_400_000);
+        assert_eq!(ui.hello().map(|e| e.contact.talked), Some(19_950));
+        ui.now = Some(19_979 * 86_400_000);
+        assert!(ui.hello().is_none());
+    }
+
+    #[test]
+    fn left_and_right_jump_by_letter() {
+        let mut ui = people();
+        ui.entries.iter_mut().find(|e| e.key == "e").unwrap().contact.favorite = true;
+        ui.refresh();
+        // Eve*, ada, Anna, Bob, Zoe
+        ui.cursor = 0;
+        let mut seen = vec![];
+        for key in [Input::Right, Input::Right, Input::Right, Input::Right, Input::Left, Input::Left, Input::Left, Input::Left] {
+            press(&mut ui, &[key]);
+            seen.push(ui.cursor);
+        }
+        assert_eq!(seen, [1, 3, 4, 4, 3, 1, 0, 0]);
+        let mut empty = Ui::new();
+        press(&mut empty, &[Input::Right, Input::Left]);
+        assert_eq!(empty.cursor, 0);
     }
 }

@@ -5,6 +5,7 @@
 pub mod birthday;
 pub mod contact;
 pub mod entropy;
+pub mod stamp;
 pub mod ui;
 
 pub use contact::{Category, Contact, SortMode};

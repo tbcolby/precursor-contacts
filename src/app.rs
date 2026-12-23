@@ -4,9 +4,10 @@
 
 use contacts_core::birthday;
 use contacts_core::contact::is_record_key;
+use contacts_core::stamp;
 use contacts_core::{Contact, SortMode, Effect, Entropy, EntropyError, Entry, Field, Input, Screen, Ui};
 
-use gam::menu::Point;
+use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -56,6 +57,9 @@ pub struct App {
     visible_rows: usize,
 }
 
+/// How wide and high a stamp is.
+const STAMP: isize = 66;
+
 /// `Store::write_bytes` deletes the old record first, so a write that fails
 /// (a full store) would lose it. Put the old one back if that happens.
 fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -65,6 +69,13 @@ fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<(
             store.write_bytes(key, &old).ok();
         }
     })
+}
+
+fn ellipsize(s: &str, most: usize) -> String {
+    if s.chars().count() <= most {
+        return s.into();
+    }
+    s.chars().take(most - 1).chain(['…']).collect()
 }
 
 fn when(days: u32) -> String {
@@ -79,6 +90,7 @@ const HELP: &str = "The list
 Enter open the card
 N new contact
 S or / search
+Left and Right jump by letter
 F favorite: at the top, marked *
 B birthdays, soonest first
 O sort by name or category
@@ -86,6 +98,7 @@ D delete
 Backspace or F4 leave
 
 A card
+T you talked today: a postmark
 E edit, F favorite, D delete
 Up and Down show the others
 
@@ -256,15 +269,16 @@ impl App {
         for (row, i) in self.list.visible_range(n, self.visible_rows).enumerate() {
             let c = &self.ui.entries[self.ui.filtered[i]].contact;
             let text = if by_category { c.category.label() } else { c.phone.as_str() };
-            if c.name.chars().count() + text.chars().count() <= if c.favorite { 36 } else { 38 } {
-                self.right(top + row as isize * row_h + 2, text);
+            if c.name.chars().count() + text.chars().count() <= if c.favorite { 34 } else { 36 } {
+                self.right(top + row as isize * row_h + 2, n > self.visible_rows, text);
             }
         }
     }
 
-    /// Text ending at the right margin.
-    fn right(&self, y: isize, text: &str) {
-        self.canvas.text_right(Point::new(self.canvas.size().x - MARGIN - 4, y), 180, GlyphStyle::Regular, text);
+    /// Text at the right of a row, clear of the arrows a long list has there.
+    fn right(&self, y: isize, long: bool, text: &str) {
+        let x = self.canvas.size().x - if long { 22 } else { MARGIN + 4 };
+        self.canvas.text_right(Point::new(x, y), 180, GlyphStyle::Regular, text);
     }
 
     fn draw_list(&mut self, hint: &str) {
@@ -290,7 +304,60 @@ impl App {
                 bottom -= small;
             }
         }
+        if let Some(e) = self.ui.hello().filter(|_| self.ui.query.is_empty()) {
+            let text = Zeroizing::new(format!("Say hello to {}? You talked {}.", e.contact.name, stamp::ago(e.contact.talked, self.ui.today().unwrap_or(0))));
+            self.canvas.text(bottom - small, GlyphStyle::Small, &text);
+            bottom -= small;
+        }
+        if self.ui.entries.is_empty() {
+            self.blank_card(top, bottom);
+            return;
+        }
+        bottom = self.draw_peek(bottom);
         self.draw_contacts(top, bottom);
+    }
+
+    /// Nobody yet: a card waiting for a name.
+    fn blank_card(&self, top: isize, bottom: isize) {
+        let w = self.canvas.size().x;
+        let (l, r, t) = (MARGIN + 24, w - MARGIN - 24, top + 70);
+        self.canvas.frame(Point::new(l, t), Point::new(r, t + 150), 2);
+        self.stamp(Point::new(r - STAMP - 12, t + 12), "a new friend");
+        let rules = (0..3).map(|i| (Point::new(l + 16, t + 100 + i * 16), Point::new(l + 130 - i * 20, t + 100 + i * 16)));
+        self.canvas.fill_rects(rules, PixelColor::Dark);
+        let h = self.canvas.line_height(GlyphStyle::Regular);
+        for (i, text) in ["No contacts yet.", "Press N to write the first card."].iter().enumerate() {
+            let y = t + 170 + i as isize * (h + 2);
+            if y + h < bottom {
+                self.canvas.text_centered(Point::new(MARGIN, y), Point::new(w - MARGIN, y + h), GlyphStyle::Regular, text);
+            }
+        }
+    }
+
+    /// The chosen contact below the list, so a number is there without opening it.
+    fn draw_peek(&self, bottom: isize) -> isize {
+        let Some(e) = self.ui.selected() else { return bottom };
+        let c = &e.contact;
+        let w = self.canvas.size().x;
+        let top = bottom - STAMP - 16;
+        self.canvas.line(Point::new(MARGIN, top), Point::new(w - MARGIN, top));
+        self.stamp(Point::new(MARGIN + 2, top + 8), &c.name);
+        let left = MARGIN + STAMP + 14;
+        let (reg, small) = (self.canvas.line_height(GlyphStyle::Regular), self.canvas.line_height(GlyphStyle::Small));
+        let mut y = top + 8;
+        let talked = match self.ui.today() {
+            Some(today) if c.talked > 0 => format!("You talked {}", stamp::ago(c.talked, today)),
+            _ => String::new(),
+        };
+        let email = Zeroizing::new(ellipsize(&c.email, 38));
+        let name = Zeroizing::new(ellipsize(&c.name, 26));
+        for (style, h, text) in [(GlyphStyle::Bold, reg, &*name), (GlyphStyle::Regular, reg, &c.phone), (GlyphStyle::Small, small, &*email), (GlyphStyle::Small, small, &talked)] {
+            if !text.is_empty() {
+                self.canvas.text_in(Point::new(left, y), Point::new(w - MARGIN, y + h), style, text);
+                y += h + 1;
+            }
+        }
+        top - 2
     }
 
     fn draw_birthdays(&mut self) {
@@ -310,6 +377,7 @@ impl App {
             self.para(top + 10, bottom, GlyphStyle::Regular, "No birthdays yet. Open a contact, press E and fill in Birthday, like 16 Jan.");
             return;
         }
+        let top = self.year(top);
         let labels: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         self.birthday_list.selected = self.ui.birthday_cursor.min(rows.len() - 1);
         let row_h = self.canvas.line_height(GlyphStyle::Regular) + 4;
@@ -318,9 +386,44 @@ impl App {
         let visible = self.canvas.list(top, bottom, &labels, &self.birthday_list).max(1);
         for (row, i) in self.birthday_list.visible_range(rows.len(), visible).enumerate() {
             if rows[i].0.chars().count() <= 34 {
-                self.right(top + row as isize * row_h + 2, &rows[i].1);
+                self.right(top + row as isize * row_h + 2, rows.len() > visible, &rows[i].1);
             }
         }
+    }
+
+    /// The year as twelve columns with a candle for each birthday.
+    fn year(&self, top: isize) -> isize {
+        let small = self.canvas.line_height(GlyphStyle::Small);
+        let w = self.canvas.size().x;
+        let col = (w - 2 * MARGIN) / 12;
+        let base = top + 58;
+        let mut n = [0isize; 12];
+        for (_, e) in self.ui.birthdays() {
+            if let Some((_, m)) = birthday::parse(&e.contact.birthday) {
+                n[m as usize - 1] += 1;
+            }
+        }
+        let this = self.ui.now.map(|ms| birthday::date_of(ms).1 as usize - 1);
+        let mut rects = vec![(Point::new(MARGIN, base), Point::new(MARGIN + 12 * col, base + 2))];
+        for (m, n) in n.iter().enumerate() {
+            let x = MARGIN + m as isize * col;
+            // Four side by side; more make taller candles.
+            let (many, tall) = ((*n).min(4), 18 + 5 * (n - 4).clamp(0, 4));
+            let from = x + (col - many * 6 + 3) / 2;
+            for i in 0..many {
+                let cx = from + i * 6;
+                rects.push((Point::new(cx, base - tall), Point::new(cx + 2, base - 1)));
+                rects.push((Point::new(cx + 1, base - tall - 3), Point::new(cx + 1, base - tall - 2)));
+                rects.push((Point::new(cx, base - tall - 7), Point::new(cx + 2, base - tall - 4)));
+                rects.push((Point::new(cx + 1, base - tall - 9), Point::new(cx + 1, base - tall - 8)));
+            }
+            self.canvas.text_centered(Point::new(x, base + 5), Point::new(x + col, base + 5 + small), GlyphStyle::Small, &"JFMAMJJASOND"[m..m + 1]);
+            if this == Some(m) {
+                self.canvas.frame(Point::new(x + 3, base + 4), Point::new(x + col - 4, base + 6 + small), 1);
+            }
+        }
+        self.canvas.fill_rects(rects, PixelColor::Dark);
+        base + small + 14
     }
 
     fn draw_search(&mut self) {
@@ -341,13 +444,14 @@ impl App {
         let Some(e) = self.ui.target() else { return };
         let c = &e.contact;
         let top = self.canvas.header(&format!("{}{}", c.category.label(), if c.favorite { " · favorite" } else { "" }));
-        let bottom = self.footer_and_status("E edit · F favorite · D delete · ↑↓ others · F4 back");
+        let bottom = self.footer_and_status("T talked today · E edit · F favorite · D delete · F4 back");
         let w = self.canvas.size().x;
-        // Laid out like a card, the name first and large.
+        // Laid out like a postcard: stamp and postmark, then the name, large.
         let (left, right) = (MARGIN + 12, w - MARGIN - 12);
-        let mut y = top + 18;
-        let style = if c.name.chars().count() <= 40 { GlyphStyle::Large } else { GlyphStyle::Bold };
-        y += self.canvas.text_in(Point::new(left, y), Point::new(right, y + 3 * self.canvas.line_height(style)), style, &c.name) + 10;
+        self.stamp(Point::new(right - STAMP, top + 14), &c.name);
+        self.postmark(right - STAMP - 74, top + 14 + STAMP / 2, c.talked);
+        let mut y = top + 14 + STAMP + 10;
+        y += self.canvas.text_in(Point::new(left, y), Point::new(right, y + 3 * self.canvas.line_height(GlyphStyle::Large)), GlyphStyle::Large, &c.name) + 8;
         self.canvas.line(Point::new(left, y), Point::new(right, y));
         y += 10;
         let small = self.canvas.line_height(GlyphStyle::Small);
@@ -373,6 +477,54 @@ impl App {
         let basis = e.basis.as_deref().unwrap_or("?");
         if y + small + 8 < bottom {
             self.canvas.text(y + 8, GlyphStyle::Small, &format!("Kept in basis {basis}"));
+        }
+    }
+
+    /// A stamp with a perforated edge.
+    fn stamp(&self, at: Point, name: &str) {
+        let cell = (STAMP - 12) / stamp::SIZE as isize;
+        let edge = (STAMP - cell * stamp::SIZE as isize) / 2;
+        let mut rects = Vec::new();
+        // Teeth: three pixels on, three off, all round.
+        for i in (0..STAMP).step_by(6) {
+            for (x, y, dx, dy) in [(i, 0, 2, 1), (i, STAMP - 2, 2, 1), (0, i, 1, 2), (STAMP - 2, i, 1, 2)] {
+                rects.push((Point::new(at.x + x, at.y + y), Point::new(at.x + x + dx, at.y + y + dy)));
+            }
+        }
+        for (r, row) in stamp::picture(name).iter().enumerate() {
+            let mut x = 0;
+            while x < row.len() {
+                let run = row[x..].iter().take_while(|c| **c).count();
+                if run > 0 {
+                    let tl = Point::new(at.x + edge + x as isize * cell, at.y + edge + r as isize * cell);
+                    rects.push((tl, Point::new(tl.x + run as isize * cell - 1, tl.y + cell - 1)));
+                }
+                x += run + 1;
+            }
+        }
+        self.canvas.fill_rects(rects, PixelColor::Dark);
+    }
+
+    /// The day you last talked, struck beside the stamp.
+    fn postmark(&self, x: isize, y: isize, talked: u32) {
+        let small = self.canvas.line_height(GlyphStyle::Small);
+        if talked == 0 {
+            return;
+        }
+        let (cx, cy) = (x as i32, y as i32);
+        // Waves from the ring to the stamp.
+        let waves = (-2..=2).flat_map(|k| {
+            (0..11).map(move |i| {
+                let at = |i: i32| (cx + 32 + i * 4, cy + k * 9 + [0, 2, 0, -2][(i % 4) as usize]);
+                (at(i), at(i + 1))
+            })
+        });
+        self.canvas.lines(waves, self.canvas.content_area(), 1);
+        self.canvas.circles([((cx, cy), 30), ((cx, cy), 27)], 1, false);
+        self.canvas.text_centered(Point::new(x - 24, y - small / 2), Point::new(x + 24, y + small / 2), GlyphStyle::Small, &stamp::date(talked));
+        if let Some(today) = self.ui.today() {
+            let text = format!("You talked {}", stamp::ago(talked, today));
+            self.canvas.text_in(Point::new(MARGIN + 12, y - small / 2), Point::new(x - 34, y + 2 * small), GlyphStyle::Small, &text);
         }
     }
 

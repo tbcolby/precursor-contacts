@@ -1,6 +1,6 @@
 [package]
 name = "contacts"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Contact Book for Precursor: an offline address book stored in the PDDB"
