@@ -5,10 +5,12 @@
 //! Every screen has an exit on Backspace or F4. The menu key `∴` is consumed
 //! by GAM and never reaches the app, so nothing is bound to it.
 
+use crate::birthday;
 use crate::contact::{new_key, Contact, SortMode, MAX_EMAIL, MAX_NAME, MAX_NOTES, MAX_PHONE};
 use crate::entropy::Entropy;
 
 pub const MAX_QUERY: usize = 30;
+pub const MAX_BIRTHDAY: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -30,6 +32,9 @@ pub enum Screen {
     Search,
     ConfirmDelete,
     ConfirmDiscard,
+    /// Who has a birthday next.
+    Birthdays,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +44,13 @@ pub enum Field {
     Email,
     Notes,
     Category,
+    Birthday,
     Save,
 }
 
 impl Field {
-    pub const ALL: [Field; 6] = [Field::Name, Field::Phone, Field::Email, Field::Notes, Field::Category, Field::Save];
+    pub const ALL: [Field; 7] =
+        [Field::Name, Field::Phone, Field::Email, Field::Notes, Field::Category, Field::Birthday, Field::Save];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -52,6 +59,7 @@ impl Field {
             Field::Email => "Email",
             Field::Notes => "Notes",
             Field::Category => "Category",
+            Field::Birthday => "Birthday",
             Field::Save => "Save",
         }
     }
@@ -62,6 +70,7 @@ impl Field {
             Field::Phone => MAX_PHONE,
             Field::Email => MAX_EMAIL,
             Field::Notes => MAX_NOTES,
+            Field::Birthday => MAX_BIRTHDAY,
             Field::Category | Field::Save => 0,
         }
     }
@@ -72,6 +81,7 @@ impl Field {
             Field::Phone => Some(&mut c.phone),
             Field::Email => Some(&mut c.email),
             Field::Notes => Some(&mut c.notes),
+            Field::Birthday => Some(&mut c.birthday),
             Field::Category | Field::Save => None,
         }
     }
@@ -118,6 +128,13 @@ pub struct Ui {
     /// Records present in storage that couldn't be read (never rewritten).
     pub unreadable: usize,
     pub status: String,
+    /// Local time in milliseconds since 1970, if the clock is set.
+    pub now: Option<u64>,
+    pub birthday_cursor: usize,
+    /// Where the card goes back to.
+    view_from: Screen,
+    /// Where a saved contact leads.
+    saved_to: Screen,
 }
 
 impl Default for Ui {
@@ -141,6 +158,10 @@ impl Ui {
             delete_from: Screen::List,
             unreadable: 0,
             status: String::new(),
+            now: None,
+            birthday_cursor: 0,
+            view_from: Screen::List,
+            saved_to: Screen::View,
         }
     }
 
@@ -165,6 +186,47 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    /// Everyone with a birthday, soonest first, and the days until it. Without
+    /// a clock, in the order of the year.
+    pub fn birthdays(&self) -> Vec<(u32, &Entry)> {
+        let mut v: Vec<(u32, &Entry)> = self
+            .entries
+            .iter()
+            .filter_map(|e| Some((birthday::days_until(birthday::parse(&e.contact.birthday)?, self.now.unwrap_or(0)), e)))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| crate::contact::cmp_name(&a.1.contact, &b.1.contact)));
+        v
+    }
+
+    /// Mark a contact as a favorite, or not.
+    fn toggle_favorite(&mut self, key: Option<String>) -> Effect {
+        let Some(i) = key.and_then(|k| self.find(&k)) else { return Effect::None };
+        let mut c = self.entries[i].contact.clone();
+        c.favorite = !c.favorite;
+        self.saved_to = self.screen;
+        Effect::Save(self.entries[i].key.clone(), c)
+    }
+
+    fn key_birthdays(&mut self, key: Input) -> Effect {
+        let list: Vec<String> = self.birthdays().iter().map(|b| b.1.key.clone()).collect();
+        let last = list.len().saturating_sub(1);
+        self.birthday_cursor = self.birthday_cursor.min(last);
+        match key {
+            Input::Up => self.birthday_cursor = self.birthday_cursor.saturating_sub(1),
+            Input::Down => self.birthday_cursor = (self.birthday_cursor + 1).min(last),
+            Input::Enter => {
+                if let Some(k) = list.get(self.birthday_cursor) {
+                    self.target = Some(k.clone());
+                    self.view_from = Screen::Birthdays;
+                    self.screen = Screen::View;
+                }
+            }
+            Input::Backspace | Input::F(4) => self.screen = Screen::List,
+            _ => {}
+        }
+        Effect::None
     }
 
     fn find(&self, key: &str) -> Option<usize> { self.entries.iter().position(|e| e.key == key) }
@@ -202,6 +264,11 @@ impl Ui {
             Screen::Search => self.key_search(key),
             Screen::ConfirmDelete => self.key_confirm_delete(key),
             Screen::ConfirmDiscard => self.key_confirm_discard(key),
+            Screen::Birthdays => self.key_birthdays(key),
+            Screen::Help => {
+                self.screen = Screen::List;
+                Effect::None
+            }
         }
     }
 
@@ -240,10 +307,14 @@ impl Ui {
             Input::Enter => {
                 if let Some(k) = self.selected().map(|e| e.key.clone()) {
                     self.target = Some(k);
+                    self.view_from = Screen::List;
                     self.screen = Screen::View;
                 }
             }
-            Input::Char('n') | Input::Char('N') | Input::F(1) => self.open_form(None),
+            Input::Char('n') | Input::Char('N') | Input::F(1) => {
+                self.view_from = Screen::List;
+                self.open_form(None);
+            }
             Input::Char('s') | Input::Char('S') | Input::Char('/') | Input::F(2) => self.screen = Screen::Search,
             Input::Char('o') | Input::Char('O') => {
                 self.sort = self.sort.toggle();
@@ -255,6 +326,12 @@ impl Ui {
                     self.start_delete(Screen::List);
                 }
             }
+            Input::Char('f') | Input::Char('F') => return self.toggle_favorite(self.selected().map(|e| e.key.clone())),
+            Input::Char('b') | Input::Char('B') => {
+                self.birthday_cursor = 0;
+                self.screen = Screen::Birthdays;
+            }
+            Input::Char('h') | Input::Char('H') | Input::Char('?') => self.screen = Screen::Help,
             // Backspace first clears an active filter, then leaves.
             Input::Backspace if !self.query.is_empty() => {
                 self.query.clear();
@@ -280,9 +357,22 @@ impl Ui {
                     self.start_delete(Screen::View);
                 }
             }
+            Input::Char('f') | Input::Char('F') => return self.toggle_favorite(self.target.clone()),
+            // The cards of the list it was opened from, one after another.
+            Input::Up | Input::Down if self.view_from == Screen::Birthdays => {
+                self.key_birthdays(key);
+                self.target = self.birthdays().get(self.birthday_cursor).map(|b| b.1.key.clone()).or(self.target.take());
+            }
+            Input::Up | Input::Down => {
+                self.cursor = match key {
+                    Input::Up => self.cursor.saturating_sub(1),
+                    _ => (self.cursor + 1).min(self.filtered.len().saturating_sub(1)),
+                };
+                self.target = self.selected().map(|e| e.key.clone()).or(self.target.take());
+            }
             Input::Backspace | Input::F(4) => {
                 self.target = None;
-                self.screen = Screen::List;
+                self.screen = self.view_from;
             }
             _ => {}
         }
@@ -358,7 +448,17 @@ impl Ui {
             self.status = "Name is required".into();
             return Effect::None;
         }
-        for f in [Field::Name, Field::Phone, Field::Email, Field::Notes] {
+        if !self.form.birthday.trim().is_empty() {
+            match birthday::parse(&self.form.birthday) {
+                Some(b) => self.form.birthday = birthday::format(b),
+                None => {
+                    self.field = Field::ALL.iter().position(|f| *f == Field::Birthday).unwrap_or(0);
+                    self.status = "Birthday: a day and a month, like 16 Jan".into();
+                    return Effect::None;
+                }
+            }
+        }
+        for f in [Field::Name, Field::Phone, Field::Email, Field::Notes, Field::Birthday] {
             if let Some(t) = f.text(&mut self.form) {
                 *t = t.trim().to_string();
             }
@@ -374,6 +474,7 @@ impl Ui {
                 }
             },
         };
+        self.saved_to = Screen::View;
         Effect::Save(key, self.form.clone())
     }
 
@@ -399,8 +500,8 @@ impl Ui {
         if let Some(pos) = self.filtered.iter().position(|&i| self.entries[i].key == key) {
             self.cursor = pos;
         }
-        self.target = Some(key);
-        self.screen = Screen::View;
+        self.screen = self.saved_to;
+        self.target = (self.screen == Screen::View).then_some(key);
     }
 
     /// The write failed: stay on the form with everything typed.
@@ -546,7 +647,7 @@ mod tests {
         assert_eq!(ui.current_field(), Field::Category);
         press(&mut ui, &[Input::Right]);
         assert_eq!(ui.form.category, Category::Work);
-        let (key, c) = match press(&mut ui, &[Input::Down, Input::Enter]) {
+        let (key, c) = match press(&mut ui, &[Input::Down, Input::Down, Input::Enter]) {
             Effect::Save(k, c) => (k, c),
             e => panic!("{e:?}"),
         };
@@ -733,7 +834,7 @@ mod tests {
     fn delete_from_view_targets_viewed_contact() {
         let mut ui = sample();
         press(&mut ui, &[Input::Down, Input::Down, Input::Enter]); // carol
-        press(&mut ui, &[Input::Up]); // ignored on View
+        press(&mut ui, &[Input::Up, Input::Down]); // bob, and back
         press(&mut ui, &[Input::Char('d')]);
         assert_eq!(ui.screen, Screen::ConfirmDelete);
         match press(&mut ui, &[Input::Char('Y')]) {
@@ -823,5 +924,119 @@ mod tests {
         press(&mut ui, &[Input::Up, Input::Down, Input::Enter, Input::Char('d')]);
         assert_eq!(ui.screen, Screen::List);
         assert!(ui.selected().is_none());
+    }
+
+    fn save(ui: &mut Ui, e: Effect) {
+        let Effect::Save(k, c) = e else { panic!("{e:?} {}", ui.status) };
+        ui.on_saved(k, c, None);
+    }
+
+    #[test]
+    fn favorites_come_first() {
+        let mut ui = sample();
+        let e = press(&mut ui, &[Input::Down, Input::Char('f')]);
+        save(&mut ui, e);
+        assert_eq!(ui.screen, Screen::List);
+        assert_eq!(names(&ui), ["bob", "Alice", "carol", "Quinn"]);
+        assert_eq!(ui.selected().unwrap().contact.name, "bob", "the cursor went along");
+        let e = press(&mut ui, &[Input::Enter, Input::Char('f')]);
+        save(&mut ui, e);
+        assert_eq!(ui.screen, Screen::View);
+        assert!(!ui.target().unwrap().contact.favorite);
+    }
+
+    #[test]
+    fn birthdays_are_checked_and_listed() {
+        let mut ui = sample();
+        ui.now = Some(1_800_132_000_000); // 16 January 2027
+        press(&mut ui, &[Input::Enter, Input::Char('e'), Input::Up]);
+        press(&mut ui, &[Input::Down; 5]);
+        assert_eq!(ui.current_field(), Field::Birthday);
+        type_str(&mut ui, "31 feb");
+        assert!(matches!(press(&mut ui, &[Input::F(2)]), Effect::None));
+        assert!(ui.status.contains("16 Jan"));
+        press(&mut ui, &[Input::Backspace; 6]);
+        type_str(&mut ui, "jan 15");
+        let e = press(&mut ui, &[Input::F(2)]);
+        save(&mut ui, e);
+        assert_eq!(ui.target().unwrap().contact.birthday, "15 Jan");
+        for (i, b) in [(1, "16 Jan"), (2, "nonsense"), (3, "1 Feb")] {
+            ui.entries[i].contact.birthday = b.into();
+        }
+        let b: Vec<(u32, &str)> = ui.birthdays().iter().map(|b| (b.0, b.1.contact.birthday.as_str())).collect();
+        assert_eq!(b, [(0, "16 Jan"), (16, "1 Feb"), (364, "15 Jan")]);
+        press(&mut ui, &[Input::Backspace, Input::Char('b'), Input::Down, Input::Enter]);
+        assert_eq!(ui.target().unwrap().contact.birthday, "1 Feb");
+        press(&mut ui, &[Input::Down]);
+        assert_eq!(ui.target().unwrap().contact.birthday, "15 Jan");
+        press(&mut ui, &[Input::Backspace]);
+        assert_eq!(ui.screen, Screen::Birthdays);
+        press(&mut ui, &[Input::F(4)]);
+        assert_eq!(ui.screen, Screen::List);
+    }
+
+    #[test]
+    fn arrows_turn_the_cards() {
+        let mut ui = sample();
+        press(&mut ui, &[Input::Enter, Input::Down, Input::Down]);
+        assert_eq!(ui.target().unwrap().contact.name, "carol");
+        press(&mut ui, &[Input::Backspace]);
+        assert_eq!(ui.selected().unwrap().contact.name, "carol");
+    }
+
+    /// Random keys, writes that fail and a basis that comes and goes: no
+    /// panic, and memory always matches what was saved.
+    #[test]
+    fn random_keys() {
+        let mut ui = sample();
+        let mut saved: std::collections::BTreeMap<String, Vec<u8>> =
+            ui.entries.iter().map(|e| (e.key.clone(), serde_json::to_vec(&e.contact).unwrap())).collect();
+        let mut rng = XorShift(9);
+        let mut saves = 0;
+        let mut s = 7u32;
+        let mut r = |n: u32| {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (s >> 8) % n
+        };
+        let letters: Vec<char> = "nsodfbhye?/ 1jan5".chars().collect();
+        for i in 0..40_000 {
+            let k = match r(12) {
+                0 => Input::Up,
+                1 => Input::Down,
+                2 => Input::Left,
+                3 => Input::Right,
+                4 | 5 => Input::Enter,
+                6 => Input::Backspace,
+                7 => Input::F(1 + r(4) as u8),
+                _ => Input::Char(letters[r(letters.len() as u32) as usize]),
+            };
+            let ok = r(4) > 0;
+            match ui.on_key(k, &mut rng) {
+                Effect::Save(k, c) if ok => {
+                    saved.insert(k.clone(), serde_json::to_vec(&c).unwrap());
+                    ui.on_saved(k, c, None);
+                    saves += 1;
+                }
+                Effect::Save(..) => ui.on_save_failed("full"),
+                Effect::Delete(k) if ok => {
+                    saved.remove(&k);
+                    ui.on_deleted(&k);
+                }
+                Effect::Delete(_) => ui.on_delete_failed("busy"),
+                _ => {}
+            }
+            if r(200) == 0 {
+                let part = |(k, v): (&String, &Vec<u8>)| Entry { key: k.clone(), contact: Contact::parse(v).unwrap(), basis: None };
+                ui.set_entries(saved.iter().take(r(9) as usize).map(part).collect(), 0);
+                ui.set_entries(saved.iter().map(part).collect(), 0);
+            }
+            assert!(ui.cursor == 0 || ui.cursor < ui.filtered.len());
+            assert!(!matches!(ui.screen, Screen::View | Screen::ConfirmDelete) || ui.target().is_some());
+            if i % 500 == 0 {
+                assert_eq!(ui.entries.len(), saved.len());
+                assert!(ui.entries.iter().all(|e| saved[&e.key] == serde_json::to_vec(&e.contact).unwrap()));
+            }
+        }
+        assert!(saves > 40, "{saves}");
     }
 }

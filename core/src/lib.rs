@@ -2,6 +2,7 @@
 //! screen state machine. No Xous dependencies; everything here is
 //! unit-tested on the host.
 
+pub mod birthday;
 pub mod contact;
 pub mod entropy;
 pub mod ui;

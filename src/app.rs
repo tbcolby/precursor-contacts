@@ -2,6 +2,7 @@
 //! made by `contacts_core::Ui`; this file maps keys to it, carries out its
 //! effects, and draws its state.
 
+use contacts_core::birthday;
 use contacts_core::contact::is_record_key;
 use contacts_core::{Contact, SortMode, Effect, Entropy, EntropyError, Entry, Field, Input, Screen, Ui};
 use core::fmt::Write;
@@ -49,8 +50,10 @@ pub struct App {
     canvas: Canvas,
     store: Store,
     trng: Trng,
+    clock: llio::LocalTime,
     ui: Ui,
     list: ListState,
+    birthday_list: ListState,
     visible_rows: usize,
 }
 
@@ -65,10 +68,46 @@ fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<(
     })
 }
 
+fn when(days: u32) -> String {
+    match days {
+        0 => "today".into(),
+        1 => "tomorrow".into(),
+        n => format!("in {n} days"),
+    }
+}
+
+const HELP: &str = "The list
+Enter open the card
+N new contact
+S or / search
+F favorite: at the top, marked *
+B birthdays, soonest first
+O sort by name or category
+D delete
+Backspace or F4 leave
+
+A card
+E edit, F favorite, D delete
+Up and Down show the others
+
+The form
+Up and Down choose a line
+F2 saves, F4 leaves it";
+
 impl App {
     pub fn new(xns: &xous_names::XousNames, canvas: Canvas, store: Store) -> Self {
         let trng = Trng::new(xns).expect("can't connect to TRNG");
-        let mut app = Self { canvas, store, trng, ui: Ui::new(), list: ListState::default(), visible_rows: 1 };
+        let mut app = Self {
+            canvas,
+            store,
+            trng,
+            clock: llio::LocalTime::new(),
+            ui: Ui::new(),
+            list: ListState::default(),
+            birthday_list: ListState::default(),
+            visible_rows: 1,
+        };
+        app.ui.now = app.clock.get_local_time_ms();
         app.reload();
         app
     }
@@ -155,7 +194,9 @@ impl App {
         }
     }
 
+    /// The day may have changed.
     pub fn on_foreground(&mut self) {
+        self.ui.now = self.clock.get_local_time_ms();
         self.canvas.refresh_size();
         self.draw();
     }
@@ -182,12 +223,18 @@ impl App {
     pub fn draw(&mut self) {
         self.canvas.clear();
         match self.ui.screen {
-            Screen::List => self.draw_list("Enter open · N new · S search · O sort · D delete"),
+            Screen::List => self.draw_list("Enter open · N new · S search · B birthdays · H help"),
             Screen::Search => self.draw_search(),
             Screen::View => self.draw_view(),
             Screen::Edit => self.draw_edit(),
             Screen::ConfirmDelete => self.draw_confirm_delete(),
             Screen::ConfirmDiscard => self.draw_confirm_discard(),
+            Screen::Birthdays => self.draw_birthdays(),
+            Screen::Help => {
+                let top = self.canvas.header("Help");
+                let bottom = self.canvas.footer("Any key: close");
+                self.para(top, bottom, GlyphStyle::Regular, HELP);
+            }
         }
         self.canvas.flush();
     }
@@ -201,15 +248,16 @@ impl App {
         }
         let row_h = self.canvas.line_height(GlyphStyle::Regular) + 4;
         let by_category = self.ui.sort == SortMode::ByCategory;
-        let names: Vec<&str> = self.ui.filtered.iter().map(|&i| self.ui.entries[i].contact.name.as_str()).collect();
+        let name = |c: &Contact| if c.favorite { format!("* {}", c.name) } else { c.name.clone() };
+        let names = Zeroizing::new(self.ui.filtered.iter().map(|&i| name(&self.ui.entries[i].contact)).collect::<Vec<String>>());
         self.list.selected = self.ui.cursor;
         self.list.clamp(n, self.visible_rows);
-        self.visible_rows = self.canvas.list(top, bottom, &names, &self.list).max(1);
+        self.visible_rows = self.canvas.list(top, bottom, names.as_slice(), &self.list).max(1);
         // The number at the right, or the category when sorted by it.
         for (row, i) in self.list.visible_range(n, self.visible_rows).enumerate() {
             let c = &self.ui.entries[self.ui.filtered[i]].contact;
             let text = if by_category { c.category.label() } else { c.phone.as_str() };
-            if c.name.chars().count() + text.chars().count() <= 38 {
+            if c.name.chars().count() + text.chars().count() <= if c.favorite { 36 } else { 38 } {
                 self.right(top + row as isize * row_h + 2, text);
             }
         }
@@ -239,7 +287,48 @@ impl App {
             self.canvas.text(bottom - small, GlyphStyle::Small, &format!("Couldn't read {} saved contacts. They were left alone.", self.ui.unreadable));
             bottom -= small;
         }
+        // Whose birthday it is, or will be within the week.
+        if self.ui.now.is_some() && self.ui.query.is_empty() {
+            let soon = self.ui.birthdays();
+            if let Some((days, e)) = soon.first().filter(|b| b.0 <= 7) {
+                let more = soon.iter().filter(|b| b.0 <= 7).count() - 1;
+                let and = if more > 0 { format!(" (B: {more} more)") } else { String::new() };
+                let text = Zeroizing::new(format!("Birthday {}: {}{and}", when(*days), e.contact.name));
+                self.canvas.text(bottom - small, GlyphStyle::Small, &text);
+                bottom -= small;
+            }
+        }
         self.draw_contacts(top, bottom);
+    }
+
+    fn draw_birthdays(&mut self) {
+        let top = self.canvas.header("Birthdays");
+        let bottom = self.footer_and_status("Enter open · ↑↓ move · F4 back");
+        let rows: Vec<(String, String)> = self
+            .ui
+            .birthdays()
+            .iter()
+            .map(|(days, e)| {
+                let name = e.contact.name.as_str();
+                let label = if self.ui.now.is_some() { format!("{name}, {}", when(*days)) } else { name.to_string() };
+                (label, birthday::parse(&e.contact.birthday).map_or(String::new(), birthday::format))
+            })
+            .collect();
+        if rows.is_empty() {
+            self.para(top + 10, bottom, GlyphStyle::Regular, "No birthdays yet. Open a contact, press E and fill in Birthday, like 16 Jan.");
+            return;
+        }
+        let labels: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        self.birthday_list.selected = self.ui.birthday_cursor.min(rows.len() - 1);
+        let row_h = self.canvas.line_height(GlyphStyle::Regular) + 4;
+        let visible = ((bottom - top) / row_h).max(1) as usize;
+        self.birthday_list.clamp(rows.len(), visible);
+        let visible = self.canvas.list(top, bottom, &labels, &self.birthday_list).max(1);
+        for (row, i) in self.birthday_list.visible_range(rows.len(), visible).enumerate() {
+            if rows[i].0.chars().count() <= 34 {
+                self.right(top + row as isize * row_h + 2, &rows[i].1);
+            }
+        }
     }
 
     fn draw_search(&mut self) {
@@ -259,8 +348,8 @@ impl App {
     fn draw_view(&self) {
         let Some(e) = self.ui.target() else { return };
         let c = &e.contact;
-        let top = self.canvas.header(c.category.label());
-        let bottom = self.footer_and_status("E edit · D delete · F4 back");
+        let top = self.canvas.header(&format!("{}{}", c.category.label(), if c.favorite { " · favorite" } else { "" }));
+        let bottom = self.footer_and_status("E edit · F favorite · D delete · ↑↓ others · F4 back");
         let w = self.canvas.size().x;
         // Laid out like a card, the name first and large.
         let (left, right) = (MARGIN + 12, w - MARGIN - 12);
@@ -271,7 +360,11 @@ impl App {
         y += 10;
         let small = self.canvas.line_height(GlyphStyle::Small);
         let reg = self.canvas.line_height(GlyphStyle::Regular);
-        for (label, value) in [("Phone", &c.phone), ("Email", &c.email), ("Notes", &c.notes)] {
+        let birthday = Zeroizing::new(match (birthday::parse(&c.birthday), self.ui.now) {
+            (Some(b), Some(now)) => format!("{}, {}", birthday::format(b), when(birthday::days_until(b, now))),
+            _ => c.birthday.clone(),
+        });
+        for (label, value) in [("Phone", &c.phone), ("Email", &c.email), ("Birthday", &*birthday), ("Notes", &c.notes)] {
             if value.is_empty() || y + small + reg > bottom {
                 continue;
             }
@@ -310,6 +403,7 @@ impl App {
                         Field::Name => &f.name,
                         Field::Phone => &f.phone,
                         Field::Email => &f.email,
+                        Field::Birthday => &f.birthday,
                         _ => &f.notes,
                     };
                     line.push_str(field.label());
@@ -336,6 +430,9 @@ impl App {
                 self.canvas.frame(Point::new(MARGIN - 2, y), Point::new(w - MARGIN + 1, y + h - 1), 1);
             }
             y += h + 2;
+        }
+        if self.ui.current_field() == Field::Birthday {
+            y += self.canvas.text(y, GlyphStyle::Small, "A day and a month, like 16 Jan") + 2;
         }
         if y < bottom && self.ui.is_new() {
             let target = self.store.target_basis().unwrap_or_else(|| "?".into());

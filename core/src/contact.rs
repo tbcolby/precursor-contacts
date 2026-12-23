@@ -70,6 +70,11 @@ pub struct Contact {
     pub email: String,
     pub notes: String,
     pub category: Category,
+    /// `16 Jan`, or empty. Missing in records from before 0.3.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub birthday: String,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub favorite: bool,
 }
 
 /// Personal data: `Debug` shows only the shape, so a stray `{:?}` in a log
@@ -86,6 +91,7 @@ impl Drop for Contact {
         self.phone.zeroize();
         self.email.zeroize();
         self.notes.zeroize();
+        self.birthday.zeroize();
     }
 }
 
@@ -111,6 +117,8 @@ impl Contact {
             email: String::new(),
             notes: String::new(),
             category: Category::Personal,
+            birthday: String::new(),
+            favorite: false,
         }
     }
 
@@ -121,14 +129,21 @@ impl Contact {
         struct V {
             version: u32,
         }
-        let v: V = serde_json::from_slice(bytes).map_err(|_| RecordError::Unparsable)?;
+        // The record at the start, whatever stale bytes follow it.
+        fn first<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RecordError> {
+            match serde_json::Deserializer::from_slice(bytes).into_iter::<T>().next() {
+                Some(Ok(t)) => Ok(t),
+                _ => Err(RecordError::Unparsable),
+            }
+        }
+        let v: V = first(bytes)?;
         if v.version > RECORD_VERSION {
             return Err(RecordError::NewerVersion(v.version));
         }
-        serde_json::from_slice(bytes).map_err(|_| RecordError::Unparsable)
+        first(bytes)
     }
 
-    /// Case-insensitive substring match on name, phone, email and notes. A
+    /// Case-insensitive substring match on every text field. A
     /// number matches a phone however either is spaced or punctuated.
     /// An empty query matches everything.
     pub fn matches(&self, query: &str) -> bool {
@@ -141,7 +156,7 @@ impl Contact {
         if number && digits(&self.phone).contains(&digits(&q)) {
             return true;
         }
-        [&self.name, &self.phone, &self.email, &self.notes].iter().any(|f| fold(f).contains(&q))
+        [&self.name, &self.phone, &self.email, &self.notes, &self.birthday].iter().any(|f| fold(f).contains(&q))
     }
 }
 
@@ -172,7 +187,8 @@ impl SortMode {
 
     pub fn cmp(self, a: &Contact, b: &Contact) -> Ordering {
         match self {
-            SortMode::Alpha => cmp_name(a, b),
+            // Favorites come first.
+            SortMode::Alpha => b.favorite.cmp(&a.favorite).then_with(|| cmp_name(a, b)),
             SortMode::ByCategory => a.category.cmp(&b.category).then_with(|| cmp_name(a, b)),
         }
     }
@@ -216,10 +232,12 @@ mod tests {
     #[test]
     fn corrupt_is_an_error_not_skipped_silently() {
         // Regression: a shorter in-place rewrite (set_len missing) left a stale
-        // tail and load_all_contacts skipped the record without a word.
+        // tail and load_all_contacts skipped the record without a word. The
+        // contact before the tail is whole.
         let mut j = serde_json::to_vec(&c("Bob", Category::Other)).unwrap();
         j.extend_from_slice(b"nal\"}");
-        assert_eq!(Contact::parse(&j), Err(RecordError::Unparsable));
+        assert_eq!(Contact::parse(&j).unwrap().name, "Bob");
+        assert_eq!(Contact::parse(&j[..j.len() - 6]), Err(RecordError::Unparsable));
         assert_eq!(Contact::parse(br#"{"version":4}"#), Err(RecordError::NewerVersion(4)));
     }
 
@@ -289,6 +307,26 @@ mod tests {
         }
         for q in ["5559", "ada5", "x555"] {
             assert!(!c.matches(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn older_records_open_and_are_written_the_same() {
+        let old = br#"{"version":1,"name":"Ada","phone":"1","email":"","notes":"","category":"Work"}"#;
+        let mut c = Contact::parse(old).unwrap();
+        assert_eq!(serde_json::to_vec(&c).unwrap(), old);
+        c.birthday = "29 Feb".into();
+        c.favorite = true;
+        let mut bytes = serde_json::to_vec(&c).unwrap();
+        bytes.extend_from_slice(b"stale\"}");
+        assert!(Contact::parse(&bytes).unwrap() == c);
+        for i in 0..bytes.len() {
+            let _ = Contact::parse(&bytes[..i]);
+            for bad in 0..=255 {
+                let mut b = bytes.clone();
+                b[i] = bad;
+                let _ = Contact::parse(&b);
+            }
         }
     }
 }

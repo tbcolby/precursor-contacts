@@ -4,9 +4,11 @@ An offline address book for the [Precursor](https://precursor.dev). Contacts liv
 
 ## Features
 
-- **Contacts** with name (required, up to 40 chars), phone (20), email (60), notes (120) and a category (Personal, Work, Family, Other). Limits count characters, so accented names work.
+- **Contacts** with name (required, up to 40 chars), phone (20), email (60), notes (120), a birthday (day and month) and a category (Personal, Work, Family, Other). Limits count characters, so accented names work.
 - **Search** as you type across name, phone, email and notes, case-insensitive; numbers match however they are spaced. The filter stays on the list until you clear it.
-- **Sort** alphabetically or by category then name. Both use the same case-insensitive name order.
+- **Sort** alphabetically or by category then name. Both use the same case-insensitive name order; favorites come first in A-Z.
+- **Favorites** stay at the top of the A-Z list, marked `*`.
+- **Birthdays**, soonest first, with the days to go; the list says when one is within a week. Someone born on 29 February has theirs on 1 March in other years.
 - **View** shows every field and which PDDB basis the contact lives in.
 - **Add / edit / delete**, with a confirmation before deleting and before discarding unsaved edits. Saving without a name keeps the form and says "Name is required".
 - **Basis aware.** Locking or unlocking a basis reloads the list, so contacts in a locked basis disappear from memory and screen, and contacts in a newly unlocked basis appear. The new-contact form shows which basis it will be saved to, and the confirmation names the basis it landed in.
@@ -20,6 +22,9 @@ An offline address book for the [Precursor](https://precursor.dev). Contacts liv
 | | N or F1 | New contact |
 | | S, / or F2 | Search |
 | | O | Toggle sort (A-Z / category) |
+| | F | Favorite, or not |
+| | B | Birthdays (↑ ↓, Enter opens the card) |
+| | H or ? | Help |
 | | D or F3 | Delete (asks Y to confirm) |
 | | Backspace | Clear the search filter; with no filter, leave the app |
 | | F4 | Leave the app |
@@ -29,6 +34,8 @@ An offline address book for the [Precursor](https://precursor.dev). Contacts liv
 | | Backspace | Delete a character; on an empty query, cancel |
 | | F4 | Cancel (clears the filter) |
 | View | E, Enter or F1 | Edit |
+| | F | Favorite, or not |
+| | ↑ ↓ | The card before or after in the list |
 | | D or F3 | Delete (asks Y to confirm) |
 | | Backspace / F4 | Back |
 | Edit | ↑ ↓ | Previous / next field |
@@ -43,7 +50,7 @@ The menu key `∴` opens the system menu; the app never sees it. Leaving hands f
 
 ## Storage
 
-PDDB dictionary `contacts.data`, one key per contact named `c.<16 random hex>`, holding JSON `{"version":1, "name", "phone", "email", "notes", "category"}`.
+PDDB dictionary `contacts.data`, one key per contact named `c.<16 random hex>`, holding JSON `{"version":1, "name", "phone", "email", "notes", "category", "birthday":"16 Jan", "favorite":true}`. The last two are left out when empty or false.
 
 - There is no index and no id counter. Record names are random, so a lost counter can no longer make a new contact overwrite an old one, and a new contact can't collide with one in a locked basis. If the TRNG fails, the contact isn't saved and the app says so.
 - New contacts go to the most recently unlocked basis. Editing a contact rewrites its key in the basis it already lives in (delete and recreate, then sync), so contacts don't migrate between bases.
@@ -60,7 +67,7 @@ Contacts are encrypted at rest by the PDDB. Anyone who can unlock a basis can re
 - No vCard import/export and no QR export yet.
 - Contact text is wiped from the app's own buffers on drop where practical (`zeroize`), and `Debug` output never contains it. Copies made by GAM when drawing, and transient buffers inside `serde_json` and the PDDB, are outside the app's control.
 - The 0.1.0 keys (`index`, `config`, `contact.<id>`) are not migrated: that version never compiled, so no device has such data.
-- Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and 31 host tests.
+- Renode capture not yet run. `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and 38 host tests.
 
 ## Build and test
 
