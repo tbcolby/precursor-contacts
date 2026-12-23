@@ -5,9 +5,8 @@
 use contacts_core::birthday;
 use contacts_core::contact::is_record_key;
 use contacts_core::{Contact, SortMode, Effect, Entropy, EntropyError, Entry, Field, Input, Screen, Ui};
-use core::fmt::Write;
 
-use gam::menu::{Point, TextBounds, TextView};
+use gam::menu::Point;
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -265,14 +264,7 @@ impl App {
 
     /// Text ending at the right margin.
     fn right(&self, y: isize, text: &str) {
-        let w = self.canvas.size().x;
-        let mut tv = TextView::new(self.canvas.gid(), TextBounds::GrowableFromTr(Point::new(w - MARGIN - 4, y), 180));
-        tv.style = GlyphStyle::Regular;
-        tv.clear_area = false;
-        tv.draw_border = false;
-        tv.margin = Point::new(0, 0);
-        write!(tv.text, "{text}").ok();
-        self.canvas.gam().post_textview(&mut tv).ok();
+        self.canvas.text_right(Point::new(self.canvas.size().x - MARGIN - 4, y), 180, GlyphStyle::Regular, text);
     }
 
     fn draw_list(&mut self, hint: &str) {
